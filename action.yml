@@ -1,0 +1,147 @@
+name: 'llm-speed bench'
+description: 'Run llm-speed bench in CI, upload a signed run, and post the result as a PR comment.'
+author: 'meadow-kun'
+branding:
+  icon: 'activity'
+  color: 'purple'
+
+inputs:
+  model:
+    description: 'Model identifier passed to the chosen backend (e.g. mlx-community/Qwen2.5-7B-Instruct-4bit, qwen/qwen3-coder-next).'
+    required: true
+  backend:
+    description: 'One of: ollama, llama.cpp, vllm, mlx, exllamav2, hosted-api.'
+    required: true
+  api-base:
+    description: 'Base URL for the llm-speed API.'
+    required: false
+    default: 'https://api.llm-speed.com'
+  api-key:
+    description: 'Optional submitter API key. Leave empty for anonymous uploads.'
+    required: false
+    default: ''
+  anon:
+    description: 'Submit anonymously (no signing key). Default false.'
+    required: false
+    default: 'false'
+  workload:
+    description: 'Workload preset to run.'
+    required: false
+    default: 'quick'
+  comment-on-pr:
+    description: 'Post the result back as a PR comment when running on a pull_request event.'
+    required: false
+    default: 'true'
+
+outputs:
+  run-id:
+    description: 'The r_xxxx slug returned by the API.'
+    value: ${{ steps.bench.outputs.run-id }}
+  decode-tps:
+    description: 'Decode tokens-per-second (numeric).'
+    value: ${{ steps.bench.outputs.decode-tps }}
+  run-url:
+    description: 'Full https URL to the run page on llm-speed.com.'
+    value: ${{ steps.bench.outputs.run-url }}
+  badge-url:
+    description: 'Full https URL to the badge SVG.'
+    value: ${{ steps.bench.outputs.badge-url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install llm-speed
+      shell: bash
+      run: |
+        python -m pip install --user --upgrade pip
+        python -m pip install --user "llm-speed @ https://llm-speed.com/dist/llm_speed-0.0.1-py3-none-any.whl"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+    - name: Install backend (best-effort)
+      shell: bash
+      env:
+        BACKEND: ${{ inputs.backend }}
+      run: |
+        # Best-effort install of light backends only. For heavy GPU backends
+        # (vllm, exllamav2, llama.cpp w/ CUDA) the user is expected to
+        # provide a self-hosted runner with the backend pre-installed.
+        case "$BACKEND" in
+          mlx)
+            if [ "$(uname -s)" = "Darwin" ]; then
+              python -m pip install --user mlx mlx-lm || true
+            fi
+            ;;
+          ollama)
+            # Ollama daemon is expected to already be running on the runner.
+            echo "Skipping ollama install — ensure the daemon is running on this runner."
+            ;;
+          hosted-api)
+            # No local backend needed.
+            :
+            ;;
+          *)
+            echo "Backend '$BACKEND' install is left to the runner (self-hosted)."
+            ;;
+        esac
+
+    - name: Run benchmark
+      id: bench
+      shell: bash
+      env:
+        MODEL: ${{ inputs.model }}
+        BACKEND: ${{ inputs.backend }}
+        WORKLOAD: ${{ inputs.workload }}
+        LLM_SPEED_API_BASE: ${{ inputs.api-base }}
+        LLM_SPEED_API_KEY: ${{ inputs.api-key }}
+        LLM_SPEED_ANON: ${{ inputs.anon }}
+      run: |
+        set -euo pipefail
+        ARGS=(--quick --backend "$BACKEND" --model "$MODEL" --json /tmp/llm-speed-run.json)
+        if [ "${LLM_SPEED_ANON,,}" = "true" ]; then
+          ARGS+=(--anon)
+        fi
+        if [ -n "${WORKLOAD:-}" ] && [ "$WORKLOAD" != "quick" ]; then
+          ARGS+=(--workload "$WORKLOAD")
+        fi
+        llm-speed bench "${ARGS[@]}"
+
+        python "${GITHUB_ACTION_PATH}/scripts/parse_run.py" /tmp/llm-speed-run.json
+
+    - name: Comment on PR
+      if: ${{ inputs.comment-on-pr == 'true' && github.event.pull_request != null }}
+      uses: actions/github-script@v7
+      env:
+        RUN_ID: ${{ steps.bench.outputs.run-id }}
+        DECODE_TPS: ${{ steps.bench.outputs.decode-tps }}
+        RUN_URL: ${{ steps.bench.outputs.run-url }}
+        BADGE_URL: ${{ steps.bench.outputs.badge-url }}
+        MODEL: ${{ inputs.model }}
+        BACKEND: ${{ inputs.backend }}
+      with:
+        script: |
+          const { RUN_ID, DECODE_TPS, RUN_URL, BADGE_URL, MODEL, BACKEND } = process.env;
+          if (!RUN_ID) {
+            core.warning('No run id produced by llm-speed; skipping PR comment.');
+            return;
+          }
+          const body = [
+            `### llm-speed: \`${MODEL}\` on \`${BACKEND}\``,
+            '',
+            `[![llm-speed](${BADGE_URL})](${RUN_URL})`,
+            '',
+            `- decode: **${DECODE_TPS} tok/s**`,
+            `- permalink: ${RUN_URL}`,
+            '',
+            '<sub>This run is publicly visible at the permalink above. Posted by [llm-speed-action](https://github.com/meadow-kun/llm-speed-action).</sub>',
+          ].join('\n');
+          await github.rest.issues.createComment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.payload.pull_request.number,
+            body,
+          });
