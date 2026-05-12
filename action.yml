@@ -59,7 +59,7 @@ runs:
       shell: bash
       run: |
         python -m pip install --user --upgrade pip
-        python -m pip install --user "llm-speed @ https://llm-speed.com/dist/llm_speed-0.0.1-py3-none-any.whl"
+        python -m pip install --user "llm-speed==0.0.2"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
     - name: Install backend (best-effort)
